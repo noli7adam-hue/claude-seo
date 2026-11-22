@@ -64,6 +64,20 @@ BRAND = {
 }
 
 
+def _mobile_pagespeed(data):
+    """Accept a strategy result, native PSI output, or a combined-report input."""
+    for _ in range(2):
+        if not isinstance(data, dict):
+            return {}
+        if "psi" not in data:
+            break
+        data = data["psi"]
+    if not isinstance(data, dict):
+        return {}
+    mobile = data.get("mobile", data)
+    return mobile if isinstance(mobile, dict) else {}
+
+
 def _score_color(score):
     """Return brand color based on Lighthouse-style score thresholds."""
     if score >= 90:
@@ -460,7 +474,7 @@ def chart_index_status(data: dict, output_dir: Path) -> str:
 
 # ─── CSS Template ────────────────────────────────────────────────────────────
 
-def _build_css(domain: str) -> str:
+def _build_css(domain: str, report_label: str = "Google SEO Report") -> str:
     """
     Professional A4 report CSS adapted from generate_pdf.py.
 
@@ -486,7 +500,7 @@ def _build_css(domain: str) -> str:
       font-family: 'DejaVu Serif', 'Times New Roman', Georgia, serif;
     }}
     @bottom-right {{
-      content: "{_css_string(domain)} Google SEO Report";
+      content: "{_css_string(domain)} {_css_string(report_label)}";
       font-size: 8pt;
       color: #cbd5e1;
       font-family: 'DejaVu Serif', 'Times New Roman', Georgia, serif;
@@ -1301,8 +1315,7 @@ def _build_executive_summary(domain, timestamp, data, report_type):
         cards.append(("health", f"{health_score}/100", "SEO Health Score", _score_color(float(health_score))))
 
     # PSI performance score
-    psi = data.get("psi", {})
-    mobile = psi.get("psi", {}).get("mobile", psi) if isinstance(psi, dict) else {}
+    mobile = _mobile_pagespeed(data)
     perf_score = mobile.get("lighthouse_scores", {}).get("performance")
     if perf_score is not None:
         color = _score_color(perf_score)
@@ -1426,8 +1439,7 @@ def _build_cwv_section(psi_data, crux_data, chart_paths, history_data=None, sect
     lines.append(f'    <h2>{section_num}. Core Web Vitals &amp; Performance</h2>')
 
     # Section score from Lighthouse performance
-    psi = psi_data if isinstance(psi_data, dict) else {}
-    mobile = psi.get("psi", {}).get("mobile", psi)
+    mobile = _mobile_pagespeed(psi_data)
     scores = mobile.get("lighthouse_scores", {})
     perf = scores.get("performance")
     if perf is not None:
@@ -1865,10 +1877,10 @@ def _build_indexation_section(inspect_data, chart_paths, section_num=4, fig_star
         lines.append('    </thead>')
         lines.append('    <tbody>')
         for r in results:
-            verdict = r.get("verdict", "?")
+            verdict = r.get("verdict") or ("ERROR" if r.get("error") else "?")
             cls = ("status-pass" if verdict == "PASS"
                    else ("status-fail" if verdict == "FAIL" else ""))
-            idx = r.get("index_status", {})
+            idx = r.get("index_status") or {}
             cov = idx.get("coverage_state", r.get("error", "N/A"))
             crawl = idx.get("last_crawl_time", "N/A")
             if crawl and crawl != "N/A":
@@ -1922,8 +1934,7 @@ def _build_recommendations(data, section_num=5):
 
     # Collect critical items
     critical_items = []
-    psi = data.get("psi", {})
-    mobile = psi.get("psi", {}).get("mobile", psi) if isinstance(psi, dict) else {}
+    mobile = _mobile_pagespeed(data)
 
     perf = mobile.get("lighthouse_scores", {}).get("performance")
     if perf is not None and perf < 50:
@@ -2292,26 +2303,49 @@ def _make_report_url_fetcher(allowed_files):
 
 # ─── Report Assemblers ───────────────────────────────────────────────────────
 
+def _has_audit_schema(data) -> bool:
+    """True when data follows the seo-audit envelope (summary/categories/action_plan)."""
+    if not isinstance(data, dict):
+        return False
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    return bool(summary or data.get("categories") or data.get("action_plan"))
+
+
 def generate_report(report_type, data, domain, output_dir, output_format="pdf"):
     """
-    Generate a complete professional PDF/HTML report.
+    Generate a complete professional PDF, HTML, or XLSX report.
 
     Args:
         report_type: 'cwv-audit', 'gsc-performance', 'indexation', or 'full'.
         data: Dictionary with all input data.
         domain: Domain name for the report header.
         output_dir: Directory for output files.
-        output_format: 'pdf', 'html', or 'both'.
+        output_format: 'pdf', 'html', 'xlsx', 'both', or 'all'.
 
     Returns:
         Dictionary with output paths.
     """
     output_dir = Path(output_dir)
-    charts_dir = output_dir / "charts"
-    charts_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     timestamp = datetime.now().strftime("%B %d, %Y")
     result = {"report_type": report_type, "domain": domain, "files": [], "error": None}
+
+    # A workbook contains data tables, not the rendered HTML charts.
+    if output_format == "xlsx":
+        try:
+            xlsx_path = generate_xlsx(data, domain, report_type, output_dir)
+        except Exception as e:
+            result["error"] = f"XLSX generation failed: {e}"
+            return result
+        if xlsx_path:
+            result["files"].append(xlsx_path)
+        else:
+            result["error"] = "openpyxl is required for XLSX generation. Install: pip install openpyxl"
+        return result
+
+    charts_dir = output_dir / "charts"
+    charts_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Generate Charts ──────────────────────────────────────────────────────
 
@@ -2319,8 +2353,7 @@ def generate_report(report_type, data, domain, output_dir, output_format="pdf"):
 
     try:
         if report_type in ("cwv-audit", "full"):
-            psi = data.get("psi", data)
-            mobile = psi.get("psi", {}).get("mobile", psi) if isinstance(psi, dict) else {}
+            mobile = _mobile_pagespeed(data)
             path = _draw_chart(chart_lighthouse_gauges, mobile, charts_dir)
             if path:
                 chart_paths["gauges_path"] = path
@@ -2358,9 +2391,7 @@ def generate_report(report_type, data, domain, output_dir, output_format="pdf"):
 
     # ── CWV-AUDIT report ─────────────────────────────────────────────────────
     if report_type == "cwv-audit":
-        mobile = data.get("psi", data)
-        if isinstance(mobile, dict):
-            mobile = mobile.get("psi", {}).get("mobile", mobile)
+        mobile = _mobile_pagespeed(data)
         perf_score = mobile.get("lighthouse_scores", {}).get("performance") if isinstance(mobile, dict) else None
 
         sections.append(_build_title_page(
@@ -2476,13 +2507,12 @@ def generate_report(report_type, data, domain, output_dir, output_format="pdf"):
 
     # ── FULL report ──────────────────────────────────────────────────────────
     elif report_type == "full":
-        psi = data.get("psi", {})
-        mobile = psi.get("psi", {}).get("mobile", psi) if isinstance(psi, dict) else {}
+        mobile = _mobile_pagespeed(data)
         perf_score = mobile.get("lighthouse_scores", {}).get("performance") if isinstance(mobile, dict) else None
         summary = data.get("summary", {}) if isinstance(data.get("summary"), dict) else {}
         health_score = summary.get("health_score")
         display_score = health_score if health_score is not None else perf_score
-        has_audit_schema = bool(summary or data.get("categories") or data.get("action_plan"))
+        has_audit_schema = _has_audit_schema(data)
 
         sections.append(_build_title_page(
             domain, "Full SEO Audit Report" if has_audit_schema else "Google SEO Intelligence Report",
@@ -2591,7 +2621,8 @@ def generate_report(report_type, data, domain, output_dir, output_format="pdf"):
 
     # ── Assemble Final HTML ──────────────────────────────────────────────────
 
-    css = _build_css(domain)
+    is_audit = report_type == "full" and _has_audit_schema(data)
+    css = _build_css(domain, "SEO Audit Report" if is_audit else "Google SEO Report")
     body = "\n".join(sections)
     html_content = (
         f'<!DOCTYPE html>\n'
@@ -2613,7 +2644,10 @@ def generate_report(report_type, data, domain, output_dir, output_format="pdf"):
     # A lone surrogate from the input JSON cannot be written as UTF-8.
     html_content = html_content.encode("utf-8", "replace").decode("utf-8")
     safe_domain = _safe_filename_part(domain)
-    base_name = f"Google-SEO-Report-{safe_domain}-{report_type}"
+    # A full audit built from the audit envelope may contain no Google API data
+    # at all, so it is not branded as a Google report.
+    prefix = "SEO-Audit-Report" if is_audit else "Google-SEO-Report"
+    base_name = f"{prefix}-{safe_domain}-{report_type}"
 
     if output_format in ("html", "both", "all"):
         html_path = output_dir / f"{base_name}.html"
@@ -2626,30 +2660,27 @@ def generate_report(report_type, data, domain, output_dir, output_format="pdf"):
 
     if output_format in ("pdf", "both", "all"):
         if HTML is None:
-            pdf_error = (
-                "weasyprint is required for PDF generation. "
-                "Install the report dependencies from requirements.txt."
-            )
+            pdf_error = _pdf_dependency_error()
             result["error"] = f'{result["error"]}; {pdf_error}' if result["error"] else pdf_error
-            return result
-        pdf_path = output_dir / f"{base_name}.pdf"
-        try:
-            allowed_files = [(p, charts_dir) for p in chart_paths.values()]
-            allowed_files.append((GOOGLE_LOGO_PATH, GOOGLE_LOGO_PATH.parent))
-            HTML(
-                string=html_content,
-                url_fetcher=_make_report_url_fetcher(allowed_files),
-            ).write_pdf(str(pdf_path))
-            result["files"].append(str(pdf_path))
-            # Post-generation review
-            review = _review_pdf(str(pdf_path), html_content)
-            if review:
-                result["review"] = review
-        except Exception as e:
-            pdf_error = f"PDF generation failed: {e}"
-            result["error"] = f'{result["error"]}; {pdf_error}' if result["error"] else pdf_error
+        else:
+            pdf_path = output_dir / f"{base_name}.pdf"
+            try:
+                allowed_files = [(p, charts_dir) for p in chart_paths.values()]
+                allowed_files.append((GOOGLE_LOGO_PATH, GOOGLE_LOGO_PATH.parent))
+                HTML(
+                    string=html_content,
+                    url_fetcher=_make_report_url_fetcher(allowed_files),
+                ).write_pdf(str(pdf_path))
+                result["files"].append(str(pdf_path))
+                # Post-generation review
+                review = _review_pdf(str(pdf_path), html_content)
+                if review:
+                    result["review"] = review
+            except Exception as e:
+                pdf_error = f"PDF generation failed: {e}"
+                result["error"] = f'{result["error"]}; {pdf_error}' if result["error"] else pdf_error
 
-    if output_format in ("xlsx", "all"):
+    if output_format == "all":
         try:
             xlsx_path = generate_xlsx(data, domain, report_type, output_dir)
             if xlsx_path:
@@ -2661,12 +2692,36 @@ def generate_report(report_type, data, domain, output_dir, output_format="pdf"):
     return result
 
 
+def _pdf_dependency_error() -> str:
+    """Explain why WeasyPrint is unavailable and how to fix it on this OS.
+
+    WeasyPrint can be pip-installed yet still fail to import because the
+    Pango/GObject system libraries are missing (an OSError), so the message
+    names the cause instead of only pointing at requirements.txt.
+    """
+    message = "weasyprint is required for PDF generation."
+    if isinstance(_PDF_IMPORT_ERROR, OSError):
+        if sys.platform == "darwin":
+            hint = "Install them with `brew install pango`."
+        elif sys.platform == "win32":
+            hint = "Install GTK/Pango with MSYS2: `pacman -S mingw-w64-ucrt-x86_64-pango`."
+        else:
+            hint = "Install them with `sudo apt install libpango-1.0-0 libpangoft2-1.0-0` (or your distro's pango package)."
+        message += (
+            " WeasyPrint is installed but could not load its system libraries "
+            f"(Pango, GObject). {hint} Details: {_PDF_IMPORT_ERROR}"
+        )
+    else:
+        message += " Install the report dependencies from requirements.txt."
+    return message
+
+
 def _review_pdf(pdf_path: str, html_content: str) -> dict:
     """
     RULE: Always review the PDF before presenting to the user.
     Check for common rendering issues.
     """
-    review = {"issues": [], "page_count": None, "file_size_kb": None}
+    review = {"issues": [], "notes": [], "page_count": None, "file_size_kb": None}
 
     # File size
     try:
@@ -2681,7 +2736,9 @@ def _review_pdf(pdf_path: str, html_content: str) -> dict:
         reader = PdfReader(pdf_path)
         review["page_count"] = len(reader.pages)
     except ImportError:
-        review["issues"].append("pypdf missing, page-count check skipped")
+        # pypdf is optional (not in requirements.txt). Its absence says
+        # nothing about the PDF, so it must not stop the review passing.
+        review["notes"].append("pypdf not installed, page-count check skipped")
 
     # HTML-level checks
     import re
@@ -2836,18 +2893,17 @@ def generate_xlsx(data, domain, report_type, output_dir):
 
     # Add scores if available
     if report_type in ("cwv-audit", "full"):
-        psi = data.get("psi", data)
-        mobile = psi.get("psi", {}).get("mobile", psi) if isinstance(psi, dict) else {}
+        mobile = _mobile_pagespeed(data)
         scores = mobile.get("lighthouse_scores", {}) if isinstance(mobile, dict) else {}
         if scores:
             ws.append(["Lighthouse Scores", ""])
             ws.append(["Category", "Score"])
             _style_header(ws, ws.max_row)
-            for cat in ["performance", "accessibility", "best_practices", "seo"]:
-                val = scores.get(cat)
+            for cat in ["performance", "accessibility", "best-practices", "seo"]:
+                val = scores.get(cat, scores.get(cat.replace("-", "_")))
                 if val is not None:
                     row_num = ws.max_row + 1
-                    _xlsx_append_row(ws, [cat.replace("_", " ").title(), int(val * 100) if val <= 1 else val])
+                    _xlsx_append_row(ws, [cat.replace("-", " ").title(), int(val * 100) if val <= 1 else val])
                     ws.cell(row=row_num, column=2).fill = _severity_fill(
                         "pass" if (val * 100 if val <= 1 else val) >= 90
                         else "warning" if (val * 100 if val <= 1 else val) >= 50
@@ -2873,7 +2929,16 @@ def generate_xlsx(data, domain, report_type, output_dir):
     _auto_width(ws)
 
     # ── GSC Queries Sheet ─────────────────────────────────────────────────────
-    gsc = data.get("gsc", {})
+    gsc = data.get("gsc", data if report_type == "gsc-performance" else {})
+
+    def _xlsx_ctr(row):
+        ctr = row.get("ctr", "")
+        if not isinstance(ctr, (int, float)):
+            return str(ctr)
+        # gsc_query emits percentages; raw API rows contain fractions.
+        normalized = "row_count" in gsc or "query" in row or "page" in row
+        return f"{ctr:.2f}%" if normalized else f"{ctr:.2%}"
+
     queries = gsc.get("queries", gsc.get("rows", []))
     if queries and isinstance(queries, list):
         ws2 = wb.create_sheet("Queries")
@@ -2882,12 +2947,12 @@ def generate_xlsx(data, domain, report_type, output_dir):
         for row_data in queries[:500]:
             if isinstance(row_data, dict):
                 keys = row_data.get("keys", [])
-                query = keys[0] if keys else row_data.get("query", "")
+                query = row_data.get("query", keys[0] if keys else "")
                 _xlsx_append_row(ws2, [
                     query,
                     row_data.get("clicks", 0),
                     row_data.get("impressions", 0),
-                    f"{row_data.get('ctr', 0):.2%}" if isinstance(row_data.get("ctr"), (int, float)) else str(row_data.get("ctr", "")),
+                    _xlsx_ctr(row_data),
                     round(row_data.get("position", 0), 1) if isinstance(row_data.get("position"), (int, float)) else row_data.get("position", ""),
                 ])
         ws2.auto_filter.ref = f"A1:E{ws2.max_row}"
@@ -2903,12 +2968,12 @@ def generate_xlsx(data, domain, report_type, output_dir):
         for row_data in pages[:500]:
             if isinstance(row_data, dict):
                 keys = row_data.get("keys", [])
-                page = keys[0] if keys else row_data.get("page", "")
+                page = row_data.get("page", keys[0] if keys else "")
                 _xlsx_append_row(ws3, [
                     page,
                     row_data.get("clicks", 0),
                     row_data.get("impressions", 0),
-                    f"{row_data.get('ctr', 0):.2%}" if isinstance(row_data.get("ctr"), (int, float)) else str(row_data.get("ctr", "")),
+                    _xlsx_ctr(row_data),
                     round(row_data.get("position", 0), 1) if isinstance(row_data.get("position"), (int, float)) else row_data.get("position", ""),
                 ])
         ws3.auto_filter.ref = f"A1:E{ws3.max_row}"
@@ -2916,7 +2981,7 @@ def generate_xlsx(data, domain, report_type, output_dir):
         _auto_width(ws3)
 
     # ── Indexation Sheet ──────────────────────────────────────────────────────
-    inspection = data.get("inspection", {})
+    inspection = data.get("inspection", data if report_type == "indexation" else {})
     results = inspection.get("results", [])
     if results and isinstance(results, list):
         ws4 = wb.create_sheet("Indexation")
@@ -2925,14 +2990,14 @@ def generate_xlsx(data, domain, report_type, output_dir):
         for item in results[:500]:
             if isinstance(item, dict):
                 result_data = item.get("inspectionResult", item)
-                idx = result_data.get("indexStatusResult", {})
+                idx = item.get("index_status") or result_data.get("indexStatusResult", {})
                 _xlsx_append_row(ws4, [
                     item.get("url", result_data.get("inspectedUrl", "")),
-                    idx.get("verdict", ""),
-                    idx.get("coverageState", ""),
-                    idx.get("indexingState", ""),
-                    idx.get("crawledAs", ""),
-                    idx.get("lastCrawlTime", ""),
+                    item.get("verdict") or idx.get("verdict") or ("ERROR" if item.get("error") else ""),
+                    idx.get("coverage_state", idx.get("coverageState", item.get("error", ""))),
+                    idx.get("indexing_state", idx.get("indexingState", "")),
+                    idx.get("crawled_as", idx.get("crawledAs", "")),
+                    idx.get("last_crawl_time", idx.get("lastCrawlTime", "")),
                 ])
         ws4.auto_filter.ref = f"A1:F{ws4.max_row}"
         ws4.freeze_panes = "A2"
